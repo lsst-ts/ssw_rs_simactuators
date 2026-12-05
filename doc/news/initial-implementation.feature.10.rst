@@ -1,0 +1,1 @@
+Added handling of position limits: ``Path`` now stores a ``Kind`` per segment and reports its position extremes; ``compute_slew`` brakes to stop exactly at a limit when tracking a target moving towards it, parks at the limit when the target leaves the range before it can be reached, and rejects paths that would cross a limit (``SimError::PathOutOfRange``).
