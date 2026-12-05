@@ -86,7 +86,13 @@ impl SimActuator {
 
     /// Command the actuator, at time `tai`, to track `target`.
     ///
-    /// On error the current motion is left unchanged.
+    /// If the target moves towards a position limit, the actuator follows it
+    /// and then brakes to stop exactly at the limit. If it cannot catch up
+    /// before the target leaves the range, it goes to the limit and stops.
+    ///
+    /// On error the current motion is left unchanged. Errors are a target
+    /// position out of range at `target.tai`, a target velocity too large,
+    /// or a path that would cross a limit (moving too fast towards it).
     pub fn set_target(&mut self, tai: f64, target: Pvt) -> Result<(), SimError> {
         let start = self.path.at(tai);
         self.path = compute_slew(start, target, &self.limits)?;
@@ -119,7 +125,7 @@ impl SimActuator {
         self.path.kind_at(tai)
     }
 
-    /// Time at which the current slew/stop ends (in position on target).
+    /// Time at which the current slew/stop ends: on target, or at rest.
     pub fn end_tai(&self) -> f64 {
         self.path.end_tai()
     }
@@ -138,6 +144,7 @@ impl SimActuator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::SimError;
 
     fn limits() -> AxisLimits {
         AxisLimits::default()
@@ -236,6 +243,50 @@ mod tests {
     }
 
     #[test]
+    fn demand_stream_running_into_limit() {
+        // Like an elevation axis following a target that rises past 90 deg.
+        let limits = AxisLimits::default()
+            .with_min_position(15.0)
+            .with_max_position(90.0)
+            .with_max_velocity(3.5)
+            .with_max_acceleration(3.5)
+            .with_jerk(14.0);
+        let mut axis = SimActuator::new(limits, 0.0, 80.0).unwrap();
+        let velocity = 0.5;
+        let demand = |t: f64| 80.0 + velocity * t; // reaches 90 at t = 20
+        let dt = 0.05;
+        let mut rejected_from = None;
+        for i in 0..1200 {
+            let tai = i as f64 * dt;
+            match axis.set_target(tai, Pvt::new(tai, demand(tai), velocity)) {
+                Ok(()) => assert!(rejected_from.is_none(), "accepted again at {tai}"),
+                Err(SimError::PositionOutOfRange { .. }) => {
+                    rejected_from.get_or_insert(tai);
+                }
+                Err(e) => panic!("{e} at {tai}"),
+            }
+            let state = axis.state(tai);
+            assert!(state.position <= 90.0 + 1e-9, "{state:?}");
+            if state.position < 89.999 {
+                assert_eq!(axis.at_limit(tai), None, "{state:?}");
+            }
+            if (1.0..19.0).contains(&tai) {
+                assert!(
+                    (state.position - demand(tai)).abs() < 1e-9,
+                    "{tai} {state:?}"
+                );
+                assert_eq!(axis.kind(tai), Kind::Tracking);
+            }
+        }
+        assert!((rejected_from.unwrap() - 20.0).abs() <= dt + 1e-9);
+        let end = axis.state(60.0);
+        assert_eq!(axis.at_limit(60.0), Some(Limit::Max));
+        assert_eq!(end.position, 90.0);
+        assert_eq!(end.velocity, 0.0);
+        assert_eq!(axis.kind(60.0), Kind::Stopped);
+    }
+
+    #[test]
     fn measurement_noise() {
         let mut axis = SimActuator::new(limits(), 0.0, 1.0)
             .unwrap()
@@ -243,8 +294,7 @@ mod tests {
         let n = 20_000;
         let positions: Vec<f64> = (0..n).map(|i| axis.measure(i as f64).position).collect();
         let mean = positions.iter().sum::<f64>() / n as f64;
-        let sigma =
-            (positions.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+        let sigma = (positions.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
         assert!((mean - 1.0).abs() < 1e-3);
         assert!((sigma - 0.01).abs() < 1e-3);
         // The true state is not affected.
