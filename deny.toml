@@ -1,0 +1,33 @@
+# Configuration for cargo-deny (https://embarkstudios.github.io/cargo-deny/).
+# Run locally with: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+# Fail on crates with security advisories, and on unmaintained or yanked
+# crates. Add an advisory ID to `ignore` (with a comment) to accept it.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licenses compatible with GPL-3.0-or-later (this crate's license).
+allow = [
+    "Apache-2.0",
+    "GPL-3.0-or-later",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Several versions of the same crate: report, but do not fail.
+multiple-versions = "warn"
+# No `version = "*"` dependencies.
+wildcards = "deny"
+
+[sources]
+# Only crates.io; no git or other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
