@@ -1,0 +1,230 @@
+use crate::error::SimError;
+use crate::limits::AxisLimits;
+use crate::noise::GaussianNoise;
+use crate::path::{Kind, Path, PathSegment, Pvt, compute_slew, compute_stop};
+
+/// Simulated axis that follows PVT demands within its kinematic limits.
+///
+/// The actuator always holds a [`Path`]; every command (`set_target`,
+/// `stop`) replaces it with a new path that starts from the actuator's state
+/// at the time of the command, so motion is continuous in position,
+/// velocity and acceleration.
+///
+/// Typical tracking loop:
+///
+/// ```
+/// use rs_simactuators::{AxisLimits, Pvt, SimActuator};
+///
+/// let limits = AxisLimits::default()
+///     .with_min_position(-90.0)
+///     .with_max_position(90.0)
+///     .with_max_velocity(3.5)
+///     .with_max_acceleration(3.5)
+///     .with_jerk(14.0);
+/// let mut axis = SimActuator::new(limits, 0.0, 0.0).unwrap();
+///
+/// // A new demand every 50 ms.
+/// for i in 0..100 {
+///     let tai = i as f64 * 0.05;
+///     axis.set_target(tai, Pvt::new(tai, 10.0 + 0.01 * tai, 0.01)).unwrap();
+/// }
+/// let state = axis.state(5.0);
+/// assert!((state.position - 10.05).abs() < 1e-6);
+/// ```
+#[derive(Clone, Debug)]
+pub struct SimActuator {
+    limits: AxisLimits,
+    path: Path,
+    target: Option<Pvt>,
+    position_noise: f64,
+    velocity_noise: f64,
+    noise: GaussianNoise,
+}
+
+impl SimActuator {
+    /// Create an actuator at rest at `position` at time `tai`.
+    pub fn new(limits: AxisLimits, tai: f64, position: f64) -> Result<Self, SimError> {
+        limits.validate()?;
+        if !limits.position_in_range(position) {
+            return Err(SimError::PositionOutOfRange {
+                position,
+                min: limits.min_position,
+                max: limits.max_position,
+            });
+        }
+        Ok(Self {
+            limits,
+            path: Path::stopped(tai, position),
+            target: None,
+            position_noise: 0.0,
+            velocity_noise: 0.0,
+            noise: GaussianNoise::new(0),
+        })
+    }
+
+    /// Add Gaussian noise (1-sigma) to the values returned by [`Self::measure`].
+    pub fn with_noise(mut self, position_sigma: f64, velocity_sigma: f64, seed: u64) -> Self {
+        self.position_noise = position_sigma.abs();
+        self.velocity_noise = velocity_sigma.abs();
+        self.noise = GaussianNoise::new(seed);
+        self
+    }
+
+    pub fn limits(&self) -> &AxisLimits {
+        &self.limits
+    }
+
+    /// The path the actuator is following.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The last target accepted by [`Self::set_target`], if still tracking it.
+    pub fn target(&self) -> Option<Pvt> {
+        self.target
+    }
+
+    /// Command the actuator, at time `tai`, to track `target`.
+    ///
+    /// On error the current motion is left unchanged.
+    pub fn set_target(&mut self, tai: f64, target: Pvt) -> Result<(), SimError> {
+        let start = self.path.at(tai);
+        self.path = compute_slew(start, target, &self.limits)?;
+        self.target = Some(target);
+        Ok(())
+    }
+
+    /// Command the actuator, at time `tai`, to stop as fast as it can.
+    pub fn stop(&mut self, tai: f64) {
+        let start = self.path.at(tai);
+        self.path = compute_stop(start, &self.limits);
+        self.target = None;
+    }
+
+    /// True state (no noise) at `tai`.
+    pub fn state(&self, tai: f64) -> PathSegment {
+        self.path.at(tai)
+    }
+
+    /// State at `tai` as a sensor would report it: true state plus noise.
+    pub fn measure(&mut self, tai: f64) -> PathSegment {
+        let mut state = self.path.at(tai);
+        state.position += self.noise.sample(self.position_noise);
+        state.velocity += self.noise.sample(self.velocity_noise);
+        state
+    }
+
+    /// What the actuator is doing at `tai`.
+    pub fn kind(&self, tai: f64) -> Kind {
+        self.path.kind_at(tai)
+    }
+
+    /// Time at which the current slew/stop ends (in position on target).
+    pub fn end_tai(&self) -> f64 {
+        self.path.end_tai()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits() -> AxisLimits {
+        AxisLimits::default()
+            .with_min_position(-270.0)
+            .with_max_position(270.0)
+            .with_max_velocity(4.0)
+            .with_max_acceleration(2.0)
+            .with_jerk(8.0)
+    }
+
+    #[test]
+    fn rejects_invalid_setup() {
+        assert!(SimActuator::new(AxisLimits::default(), 0.0, 0.0).is_err());
+        assert!(SimActuator::new(limits(), 0.0, 300.0).is_err());
+    }
+
+    #[test]
+    fn slew_then_track() {
+        let mut axis = SimActuator::new(limits(), 0.0, 0.0).unwrap();
+        assert_eq!(axis.kind(0.0), Kind::Stopped);
+
+        let target = Pvt::new(1.0, 45.0, 0.1);
+        axis.set_target(1.0, target).unwrap();
+        assert_eq!(axis.kind(1.5), Kind::Slewing);
+        let done = axis.end_tai();
+        assert_eq!(axis.kind(done), Kind::Tracking);
+        let state = axis.state(done + 10.0);
+        assert!((state.position - target.position_at(done + 10.0)).abs() < 1e-9);
+        assert!((state.velocity - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn retarget_mid_slew_is_continuous() {
+        let mut axis = SimActuator::new(limits(), 0.0, 0.0).unwrap();
+        axis.set_target(0.0, Pvt::new(0.0, 50.0, 0.0)).unwrap();
+        let before = axis.state(3.0);
+        axis.set_target(3.0, Pvt::new(3.0, -20.0, -0.5)).unwrap();
+        let after = axis.state(3.0);
+        assert!((before.position - after.position).abs() < 1e-12);
+        assert!((before.velocity - after.velocity).abs() < 1e-12);
+        assert!((before.acceleration - after.acceleration).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bad_target_keeps_current_motion() {
+        let mut axis = SimActuator::new(limits(), 0.0, 0.0).unwrap();
+        axis.set_target(0.0, Pvt::new(0.0, 10.0, 0.0)).unwrap();
+        let path = axis.path().clone();
+        assert!(axis.set_target(1.0, Pvt::new(1.0, 1000.0, 0.0)).is_err());
+        assert_eq!(axis.path(), &path);
+    }
+
+    #[test]
+    fn stop() {
+        let mut axis = SimActuator::new(limits(), 0.0, 0.0).unwrap();
+        axis.set_target(0.0, Pvt::new(0.0, 100.0, 0.0)).unwrap();
+        axis.stop(5.0);
+        assert_eq!(axis.kind(5.1), Kind::Stopping);
+        assert_eq!(axis.target(), None);
+        let end = axis.end_tai();
+        assert_eq!(axis.kind(end), Kind::Stopped);
+        assert_eq!(axis.state(end + 1.0).velocity, 0.0);
+    }
+
+    #[test]
+    fn tracks_a_stream_of_demands() {
+        // Sinusoidal demand, sampled every 50 ms like a telescope tracking loop.
+        let mut axis = SimActuator::new(limits(), 0.0, 0.0).unwrap();
+        let demand = |t: f64| (10.0 + 2.0 * (0.05 * t).sin(), 0.1 * (0.05 * t).cos());
+        let dt = 0.05;
+        let mut max_error_after_settle: f64 = 0.0;
+        for i in 0..4000 {
+            let tai = i as f64 * dt;
+            let (p, v) = demand(tai);
+            axis.set_target(tai, Pvt::new(tai, p, v)).unwrap();
+            if tai > 30.0 {
+                let err = axis.state(tai + dt / 2.0).position - demand(tai + dt / 2.0).0;
+                max_error_after_settle = max_error_after_settle.max(err.abs());
+            }
+        }
+        // Error is dominated by the linear extrapolation between demands.
+        assert!(max_error_after_settle < 1e-4, "{max_error_after_settle}");
+    }
+
+    #[test]
+    fn measurement_noise() {
+        let mut axis = SimActuator::new(limits(), 0.0, 1.0)
+            .unwrap()
+            .with_noise(0.01, 0.0, 1);
+        let n = 20_000;
+        let positions: Vec<f64> = (0..n).map(|i| axis.measure(i as f64).position).collect();
+        let mean = positions.iter().sum::<f64>() / n as f64;
+        let sigma =
+            (positions.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+        assert!((mean - 1.0).abs() < 1e-3);
+        assert!((sigma - 0.01).abs() < 1e-3);
+        // The true state is not affected.
+        assert_eq!(axis.state(0.0).position, 1.0);
+    }
+}
