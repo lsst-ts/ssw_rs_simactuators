@@ -25,6 +25,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SimError;
 
+/// Tolerance on how close we are to the limit.
+pub const POSITION_POLERANCE: f64 = 1e-9;
+
+/// One of the two position limits of an axis.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Min,
+    Max,
+}
+
 /// Kinematic limits of an axis.
 ///
 /// Motion is planned with a *constant jerk magnitude* (`jerk`), so the
@@ -148,6 +158,33 @@ impl AxisLimits {
     pub fn position_in_range(&self, position: f64) -> bool {
         (self.min_position..=self.max_position).contains(&position)
     }
+
+    /// Absolute tolerance used when comparing positions with the limits.
+    ///
+    /// It scales with the magnitude of the limits, to allow for rounding
+    /// errors in positions computed from them.
+    pub(crate) fn position_tolerance(&self) -> f64 {
+        POSITION_POLERANCE * (1.0 + self.max_position.abs().max(self.min_position.abs()))
+    }
+
+    /// Which limit `position` is at (or past), if any, like a limit switch.
+    ///
+    /// A position within a small tolerance of a limit (about [`POSITION_POLERANCE`] relative
+    /// to the magnitude of the limits) counts as being at it.
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The position to check.
+    pub fn limit_at(&self, position: f64) -> Option<Limit> {
+        let tol = self.position_tolerance();
+        if position >= self.max_position - tol {
+            Some(Limit::Max)
+        } else if position <= self.min_position + tol {
+            Some(Limit::Min)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +218,19 @@ mod tests {
         assert_eq!(limits.max_velocity, 1.0);
         assert_eq!(limits.max_acceleration, 2.0);
         assert_eq!(limits.jerk, 3.0);
+    }
+
+    #[test]
+    fn limit_at() {
+        let limits = AxisLimits::default()
+            .with_min_position(15.0)
+            .with_max_position(90.0);
+        assert_eq!(limits.limit_at(90.0), Some(Limit::Max));
+        assert_eq!(limits.limit_at(91.0), Some(Limit::Max));
+        assert_eq!(limits.limit_at(15.0), Some(Limit::Min));
+        assert_eq!(limits.limit_at(14.0), Some(Limit::Min));
+        assert_eq!(limits.limit_at(89.999), None);
+        assert_eq!(limits.limit_at(50.0), None);
     }
 
     #[test]

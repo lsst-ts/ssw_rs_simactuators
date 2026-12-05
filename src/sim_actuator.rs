@@ -20,7 +20,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::error::SimError;
-use crate::limits::AxisLimits;
+use crate::limits::{AxisLimits, Limit};
 use crate::path::{Kind, Path, PathSegment, Pvt, compute_slew, compute_stop};
 
 /// Simulated axis that follows PVT demands within its kinematic limits.
@@ -121,6 +121,16 @@ impl SimActuator {
     pub fn end_tai(&self) -> f64 {
         self.path.end_tai()
     }
+
+    /// Which position limit the actuator is at at `tai`, if any, like a
+    /// limit switch.
+    ///
+    /// This is based on position only, so it is also reported when a target
+    /// is deliberately placed at the limit, not just when the actuator
+    /// stopped there because the target ran out of range.
+    pub fn at_limit(&self, tai: f64) -> Option<Limit> {
+        self.limits.limit_at(self.state(tai).position)
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +186,19 @@ mod tests {
         let path = axis.path().clone();
         assert!(axis.set_target(1.0, Pvt::new(1.0, 1000.0, 0.0)).is_err());
         assert_eq!(axis.path(), &path);
+    }
+
+    #[test]
+    fn at_limit() {
+        let mut axis = SimActuator::new(limits(), 0.0, 0.0).unwrap();
+        assert_eq!(axis.at_limit(0.0), None);
+        // Commanded to the min limit: reported once there.
+        axis.set_target(0.0, Pvt::new(0.0, -270.0, 0.0)).unwrap();
+        assert_eq!(axis.at_limit(1.0), None);
+        assert_eq!(axis.at_limit(axis.end_tai()), Some(Limit::Min));
+        // Moving away clears it.
+        axis.set_target(500.0, Pvt::new(500.0, 0.0, 0.0)).unwrap();
+        assert_eq!(axis.at_limit(axis.end_tai()), None);
     }
 
     #[test]
