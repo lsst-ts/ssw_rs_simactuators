@@ -44,6 +44,32 @@ impl PathSegment {
         }
     }
 
+    /// Minimum and maximum position between `self.tai` and
+    /// `self.tai + duration` (`duration >= 0`).
+    pub fn position_extremes(&self, duration: f64) -> (f64, f64) {
+        let mut min = self.position.min(self.at(self.tai + duration).position);
+        let mut max = self.position.max(self.at(self.tai + duration).position);
+        // Interior extremes are where v + a*dt + j*dt^2/2 = 0.
+        let (v, a, j) = (self.velocity, self.acceleration, self.jerk);
+        let mut roots = [f64::NAN; 2];
+        if j == 0.0 {
+            if a != 0.0 {
+                roots[0] = -v / a;
+            }
+        } else {
+            let disc = a * a - 2.0 * j * v;
+            if disc >= 0.0 {
+                roots = [(-a + disc.sqrt()) / j, (-a - disc.sqrt()) / j];
+            }
+        }
+        for dt in roots.into_iter().filter(|dt| *dt > 0.0 && *dt < duration) {
+            let p = self.at(self.tai + dt).position;
+            min = min.min(p);
+            max = max.max(p);
+        }
+        (min, max)
+    }
+
     /// Return a copy with a different jerk (to start a new segment).
     pub fn with_jerk(mut self, jerk: f64) -> Self {
         self.jerk = jerk;
