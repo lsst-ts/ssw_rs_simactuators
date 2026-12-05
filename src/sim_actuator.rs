@@ -19,6 +19,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+//! The simulated actuator: follows PVT demands within its limits.
+
 use crate::error::SimError;
 use crate::limits::{AxisLimits, Limit};
 use crate::path::{Kind, Path, PathSegment, Pvt, compute_slew, compute_stop};
@@ -53,13 +55,28 @@ use crate::path::{Kind, Path, PathSegment, Pvt, compute_slew, compute_stop};
 /// ```
 #[derive(Clone, Debug)]
 pub struct SimActuator {
+    /// Kinematic limits of the axis.
     limits: AxisLimits,
+    /// The path currently being followed.
     path: Path,
+    /// The target being tracked, if any (`None` after a stop).
     target: Option<Pvt>,
 }
 
 impl SimActuator {
     /// Create an actuator at rest at `position` at time `tai`.
+    ///
+    /// # Arguments
+    ///
+    /// * `limits` - Kinematic limits of the axis.
+    /// * `tai` - Initial time (TAI, seconds).
+    /// * `position` - Initial position; must be within the position limits.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::InvalidLimits`] if `limits` are not valid (see
+    /// [`AxisLimits::validate`]), or [`SimError::PositionOutOfRange`] if
+    /// `position` is outside the position limits.
     pub fn new(limits: AxisLimits, tai: f64, position: f64) -> Result<Self, SimError> {
         limits.validate()?;
         if !limits.position_in_range(position) {
@@ -76,6 +93,7 @@ impl SimActuator {
         })
     }
 
+    /// The kinematic limits of the axis.
     pub fn limits(&self) -> &AxisLimits {
         &self.limits
     }
@@ -92,7 +110,26 @@ impl SimActuator {
 
     /// Command the actuator, at time `tai`, to track `target`.
     ///
-    /// On error the current motion is left unchanged.
+    /// If the target moves towards a position limit, the actuator follows it
+    /// and then brakes to stop exactly at the limit. If it cannot catch up
+    /// before the target leaves the range, it goes to the limit and stops.
+    ///
+    /// # Arguments
+    ///
+    /// * `tai` - Time of the command (TAI, seconds); the new path starts from
+    ///   the actuator's state at this time.
+    /// * `target` - The demand to track.
+    ///
+    /// # Errors
+    ///
+    /// On error the current motion is left unchanged. Errors are:
+    ///
+    /// * [`SimError::PositionOutOfRange`] if the target position at
+    ///   `target.tai` is outside the position limits;
+    /// * [`SimError::VelocityOutOfRange`] if the target velocity magnitude is
+    ///   not smaller than the maximum velocity;
+    /// * [`SimError::PathOutOfRange`] if the path would cross a limit (the
+    ///   actuator is moving too fast towards it to stop in time).
     pub fn set_target(&mut self, tai: f64, target: Pvt) -> Result<(), SimError> {
         let start = self.path.at(tai);
         self.path = compute_slew(start, target, &self.limits)?;
@@ -101,6 +138,13 @@ impl SimActuator {
     }
 
     /// Command the actuator, at time `tai`, to stop as fast as it can.
+    ///
+    /// Clears the current target.
+    ///
+    /// # Arguments
+    ///
+    /// * `tai` - Time of the command (TAI, seconds); braking starts from the
+    ///   actuator's state at this time.
     pub fn stop(&mut self, tai: f64) {
         let start = self.path.at(tai);
         self.path = compute_stop(start, &self.limits);
@@ -108,16 +152,24 @@ impl SimActuator {
     }
 
     /// True state (no noise) at `tai`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tai` - Time of interest (TAI, seconds).
     pub fn state(&self, tai: f64) -> PathSegment {
         self.path.at(tai)
     }
 
     /// What the actuator is doing at `tai`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tai` - Time of interest (TAI, seconds).
     pub fn kind(&self, tai: f64) -> Kind {
         self.path.kind_at(tai)
     }
 
-    /// Time at which the current slew/stop ends (in position on target).
+    /// Time at which the current slew/stop ends: on target, or at rest.
     pub fn end_tai(&self) -> f64 {
         self.path.end_tai()
     }
@@ -128,6 +180,10 @@ impl SimActuator {
     /// This is based on position only, so it is also reported when a target
     /// is deliberately placed at the limit, not just when the actuator
     /// stopped there because the target ran out of range.
+    ///
+    /// # Arguments
+    ///
+    /// * `tai` - Time of interest (TAI, seconds).
     pub fn at_limit(&self, tai: f64) -> Option<Limit> {
         self.limits.limit_at(self.state(tai).position)
     }
@@ -136,7 +192,9 @@ impl SimActuator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::SimError;
 
+    /// Valid limits shared by the tests.
     fn limits() -> AxisLimits {
         AxisLimits::default()
             .with_min_position(-270.0)
@@ -231,5 +289,49 @@ mod tests {
         }
         // Error is dominated by the linear extrapolation between demands.
         assert!(max_error_after_settle < 1e-4, "{max_error_after_settle}");
+    }
+
+    #[test]
+    fn demand_stream_running_into_limit() {
+        // Like an elevation axis following a target that rises past 90 deg.
+        let limits = AxisLimits::default()
+            .with_min_position(15.0)
+            .with_max_position(90.0)
+            .with_max_velocity(3.5)
+            .with_max_acceleration(3.5)
+            .with_jerk(14.0);
+        let mut axis = SimActuator::new(limits, 0.0, 80.0).unwrap();
+        let velocity = 0.5;
+        let demand = |t: f64| 80.0 + velocity * t; // reaches 90 at t = 20
+        let dt = 0.05;
+        let mut rejected_from = None;
+        for i in 0..1200 {
+            let tai = i as f64 * dt;
+            match axis.set_target(tai, Pvt::new(tai, demand(tai), velocity)) {
+                Ok(()) => assert!(rejected_from.is_none(), "accepted again at {tai}"),
+                Err(SimError::PositionOutOfRange { .. }) => {
+                    rejected_from.get_or_insert(tai);
+                }
+                Err(e) => panic!("{e} at {tai}"),
+            }
+            let state = axis.state(tai);
+            assert!(state.position <= 90.0 + 1e-9, "{state:?}");
+            if state.position < 89.999 {
+                assert_eq!(axis.at_limit(tai), None, "{state:?}");
+            }
+            if (1.0..19.0).contains(&tai) {
+                assert!(
+                    (state.position - demand(tai)).abs() < 1e-9,
+                    "{tai} {state:?}"
+                );
+                assert_eq!(axis.kind(tai), Kind::Tracking);
+            }
+        }
+        assert!((rejected_from.unwrap() - 20.0).abs() <= dt + 1e-9);
+        let end = axis.state(60.0);
+        assert_eq!(axis.at_limit(60.0), Some(Limit::Max));
+        assert_eq!(end.position, 90.0);
+        assert_eq!(end.velocity, 0.0);
+        assert_eq!(axis.kind(60.0), Kind::Stopped);
     }
 }

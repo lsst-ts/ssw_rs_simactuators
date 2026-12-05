@@ -31,7 +31,9 @@ pub const POSITION_POLERANCE: f64 = 1e-9;
 /// One of the two position limits of an axis.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
+    /// The lower limit, [`AxisLimits::min_position`].
     Min,
+    /// The upper limit, [`AxisLimits::max_position`].
     Max,
 }
 
