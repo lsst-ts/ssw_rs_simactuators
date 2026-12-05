@@ -27,5 +27,7 @@
 //! with jerk-limited motion; see [`path::slew`] for the algorithm.
 
 pub mod error;
+pub mod limits;
 
 pub use error::SimError;
+pub use limits::AxisLimits;
