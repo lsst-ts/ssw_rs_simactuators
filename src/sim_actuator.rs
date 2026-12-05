@@ -277,6 +277,10 @@ mod tests {
                 );
                 assert_eq!(axis.kind(tai), Kind::Tracking);
             }
+            if tai >= 1.0 {
+                // Track, brake, then stop: never slewing again.
+                assert_ne!(axis.kind(tai), Kind::Slewing, "{tai}");
+            }
         }
         assert!((rejected_from.unwrap() - 20.0).abs() <= dt + 1e-9);
         let end = axis.state(60.0);

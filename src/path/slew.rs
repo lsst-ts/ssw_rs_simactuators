@@ -197,13 +197,21 @@ pub fn compute_slew(
             let end = push_steps(&mut path, state, &brake, Kind::Stopping, |s| s);
             path.push(PathSegment::stopped(end.tai, limit), Kind::Stopped);
         } else {
-            // Cannot catch up before the target leaves the range: park at the limit.
-            path = plan(
-                start,
-                Pvt::new(start.tai, limit, 0.0),
-                limits,
-                Kind::Stopped,
-            );
+            // Cannot catch up before the target leaves the range.
+            let stop = stop_path(start, limits, None);
+            path = if (stop.last().position - limit).abs() <= limits.position_tolerance() {
+                // Already braking onto the limit (e.g. re-planning while
+                // braking): keep braking, ending exactly at the limit.
+                stop_path(start, limits, Some(limit))
+            } else {
+                // Slew to the limit and park there.
+                plan(
+                    start,
+                    Pvt::new(start.tai, limit, 0.0),
+                    limits,
+                    Kind::Stopped,
+                )
+            };
         }
     }
 
@@ -339,6 +347,13 @@ fn plan(start: PathSegment, target: Pvt, limits: &AxisLimits, final_kind: Kind) 
 
 /// Compute a path that brings `start` to rest as fast as the limits allow.
 pub fn compute_stop(start: PathSegment, limits: &AxisLimits) -> Path {
+    stop_path(start, limits, None)
+}
+
+/// Stop as fast as possible. The final (`Stopped`) segment is placed at
+/// `final_position` if given (to remove rounding errors), else where the
+/// stop ends.
+fn stop_path(start: PathSegment, limits: &AxisLimits, final_position: Option<f64>) -> Path {
     let mut state = start.with_jerk(0.0);
     state.acceleration = state
         .acceleration
@@ -352,7 +367,10 @@ pub fn compute_stop(start: PathSegment, limits: &AxisLimits) -> Path {
     );
     let mut path = Path::empty();
     let end = push_steps(&mut path, state, &steps, Kind::Stopping, |s| s);
-    path.push(PathSegment::stopped(end.tai, end.position), Kind::Stopped);
+    path.push(
+        PathSegment::stopped(end.tai, final_position.unwrap_or(end.position)),
+        Kind::Stopped,
+    );
     path
 }
 
@@ -610,6 +628,41 @@ mod tests {
         let path = compute_slew(PathSegment::stopped(0.0, -190.0), target, &limits).unwrap();
         check_path(&path, &limits);
         check_stops_at(&path, -270.0);
+    }
+
+    #[test]
+    fn replan_while_braking_at_limit() {
+        // Re-planning on the same target line while braking for the limit
+        // must keep braking (Stopping), not turn into a slew.
+        let limits = limits();
+        let target = Pvt::new(0.0, 200.0, 2.0);
+        let first = compute_slew(PathSegment::stopped(0.0, 200.0), target, &limits).unwrap();
+        let brake_start = first.segments()[first
+            .kinds()
+            .iter()
+            .position(|k| *k == Kind::Stopping)
+            .unwrap()]
+        .tai;
+        let mut path = first.clone();
+        let mut tai = brake_start;
+        while tai < first.last().tai {
+            tai += 0.05;
+            if !limits.position_in_range(target.position_at(tai)) {
+                break;
+            }
+            path = compute_slew(
+                path.at(tai),
+                Pvt::new(tai, target.position_at(tai), 2.0),
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(path.kind_at(tai), Kind::Stopping, "at {tai}");
+            check_path(&path, &limits);
+            check_stops_at(&path, 270.0);
+            // Same motion as originally planned.
+            let t = tai + 0.02;
+            assert!((path.at(t).position - first.at(t).position).abs() < 1e-9);
+        }
     }
 
     #[test]
