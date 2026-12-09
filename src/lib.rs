@@ -31,7 +31,7 @@ pub mod limits;
 pub mod path;
 pub mod sim_actuator;
 
-pub use error::SimError;
+pub use error::{PathError, SimError};
 pub use limits::{AxisLimits, Limit};
 pub use path::{Kind, Path, PathSegment, Pvt};
 pub use sim_actuator::SimActuator;

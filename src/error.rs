@@ -69,3 +69,34 @@ impl fmt::Display for SimError {
 }
 
 impl std::error::Error for SimError {}
+
+/// Errors returned when creating a [`crate::path::Path`] object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathError {
+    /// Input segments are empty.
+    EmptySegments,
+    /// Input segments and kinds vectors have different sizes.
+    InconsistentInputSizes {
+        /// Size of the input segments vector.
+        segments_len: usize,
+        /// Size of the input kinds vector.
+        kinds_len: usize,
+    },
+}
+
+impl fmt::Display for PathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PathError::EmptySegments => write!(f, "Input segments vector cannot be empty."),
+            PathError::InconsistentInputSizes {
+                segments_len,
+                kinds_len,
+            } => write!(
+                f,
+                "Input segments vector size ({segments_len}) is different from the kinds vector ({kinds_len})."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PathError {}
